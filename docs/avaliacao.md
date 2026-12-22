@@ -74,12 +74,47 @@ Das cinco reprovações, três (pub-03, pub-16, pub-20) têm os fatos certos mas
 
 O plano gratuito do OpenRouter limita a 20 requisições por minuto e o pool de cada modelo `:free` é compartilhado. `google/gemma-4-31b-it:free` devolveu 429 em todas as chamadas no mesmo dia. Por isso o gerador compatível com a OpenAI repete a chamada com espera crescente ao receber 429/503.
 
+## Estudo de custo (dezembro de 2026)
+
+Pergunta: quanto custa uma consulta com Claude, e quanto dá para cortar sem perder qualidade? As 34 perguntas (`--set todos`, acervo inteiro, público e privado), uma rodada por configuração, pela Message Batches API. O custo por consulta da tabela é o **preço normal**, que é o que uma consulta pela API ou pela interface paga; o lote só barateou a medição pela metade.
+
+| Configuração | Custo/consulta | Corte | Aprovação | Citações inválidas | Abstenção correta (fora do acervo) | Abstenções indevidas | Saída média (tokens) |
+|---|---|---|---|---|---|---|---|
+| **Antes**: Opus 5, k = 8, `max_tokens` 16000, esforço padrão | US$ 0,0449 | — | 85% (29/34) | 0 | 100% (3/3) | 2 | 828 |
+| Opus 5, esforço `low`, `max_tokens` 2048 | US$ 0,0381 | −15% | 85% | 0 | 100% | 3 | 558 |
+| **Depois (adotado)**: Sonnet 5, esforço `low`, `max_tokens` 2048 | US$ 0,0128 | −71% | 85% | 0 | 100% | 3 | 314 |
+| Haiku 4.5, `max_tokens` 2048 | US$ 0,0047 | −90% | 85% · 82% na repetição | 0 | 100% | 3 · 1 | 182 |
+| Haiku 4.5, k = 4 | US$ 0,0030 | −93% | 74% | 0 | 67%¹ | 4 | 177 |
+| Sonnet 5, esforço `low`, k = 4 | US$ 0,0082 | −82% | 76% | 0 | 100% | 7 | 277 |
+
+¹ Falso negativo do corretor: em pub-23 a resposta recusa ("Nenhuma delas contém informações sobre o cardápio"), mas a frase não casa com a expressão de abstenção. Fica registrado em vez de corrigido aqui, para não mexer na régua no meio da comparação.
+
+Entrada média: 4.838 tokens no Opus e no Sonnet com k = 8 (8 trechos mais o grafo), 3.778 no Haiku, cujo tokenizador conta menos, e cerca de 2.100 a 2.700 com k = 4.
+
+**O que se lê da tabela**
+
+- **O modelo não é o gargalo.** Com k = 8, as quatro configurações reprovam **as mesmas cinco perguntas**. Quatro são falhas de busca (pub-09, pub-19, pub-21 e priv-05: o documento esperado não chega entre os 8 trechos da híbrida) e uma é a pergunta de conflito pub-03, que nenhum modelo resolve. Trocar o Opus pelo Haiku não reprovou nenhuma pergunta a mais.
+- **Ruído de uma pergunta.** A mesma configuração do Haiku rodada duas vezes deu 29 e 28 aprovações. Diferenças de uma pergunta (3 pontos) não significam nada neste conjunto.
+- **O teto de saída corta pouco no Opus.** Esforço `low` com `max_tokens` 2048 reduziu a saída em um terço, mas a entrada pesa metade do custo. Uma resposta foi cortada pelo teto (`stop_reason: max_tokens`), ainda assim aprovada.
+- **k = 4 piora a qualidade, e o efeito se repete nos dois modelos.** Perdem pub-12, pub-18 e pub-25, com mais abstenções indevidas. O hit@4 da busca (24 de 31) quase empata com o hit@8 (25 de 31), e mesmo assim as respostas pioram: o hit@k só confere se *algum* trecho do documento certo aparece, e os fatos dessas perguntas estão espalhados por trechos de posição 5 a 8. Na linha de base, 23 das 34 respostas citam alguma fonte de número 8 ou 9. O k = 4 foi escolhido pela busca, antes de ver as respostas. Alavanca rejeitada.
+- **Cache não se aplica.** O cache de prompt precisa de um prefixo fixo de no mínimo 512 tokens (Opus 5), 1024 (Sonnet 5) ou 4096 (Haiku 4.5). O `SYSTEM_PROMPT` tem cerca de 300, e as fontes mudam a cada pergunta. Um cache de respostas (mesma pergunta, mesmos filtros) economizaria 100% nas repetidas, mas o conjunto não tem pergunta repetida e a tabela `geracoes` não guarda perguntas, por desenho. Sem como medir a taxa de repetição, ficou de fora.
+- **O reranker não foi testado.** Reordenar os trechos para usar k menor ataca o problema errado: o que falta são fatos de trechos mais abaixo, não a ordem dos primeiros.
+
+**Ressalvas.** A correção é por regra (fatos e citações), não julga a qualidade da explicação; perguntas como priv-08 ("explique como o potencial de ação é gerado") passam em todos os modelos, mas o texto do Opus pode ser melhor que o do Haiku de um jeito que a regra não vê. Uma rodada por configuração, 34 perguntas. A busca destes números é sobre o acervo inteiro e não se compara com as tabelas acima, que eram só do público: com os repositórios privados indexados, a híbrida acerta o documento em 81% das perguntas no hit@8 (eram 96% só no público), e é aí que está o ganho de qualidade que sobra.
+
+**Na prática.** Com US$ 5 por mês, o Opus 5 como estava paga cerca de 110 consultas, o Sonnet 5 com esforço `low` cerca de 390, e o Haiku 4.5 cerca de 1.060. As alavancas que valem são o modelo e o esforço. A busca continua com k = 8. O estudo inteiro (8 rodadas, contando um piloto de 3 perguntas) custou US$ 2,05 em lote.
+
+Para usar o modelo e o esforço da tabela: `LLM_MODEL`, `LLM_EFFORT` e `LLM_MAX_TOKENS` no `.env` ([configuracao.md](configuracao.md)).
+
 ## Rodar
 
 ```bash
 npm run eval                         # público, recuperação + respostas
 npm run eval -- --no-answers         # só recuperação (sem chave de API)
 npm run eval -- --set privado        # local; o resultado fica fora do git
+npm run eval -- --set todos --batch --max-usd 1          # pela Batches API (metade do preço), não envia se a estimativa passar de US$ 1
+npm run eval -- --model claude-sonnet-5 --effort low --max-tokens 2048 --k 8   # sobrescreve o .env só nesta rodada
+npm run eval -- --resume msgbatch_...                    # recupera um lote já enviado (o processo caiu no meio)
 LLM_PROVIDER=ollama npm run eval     # respostas com um modelo local
 LLM_PROVIDER=openai OPENAI_BASE_URL=https://openrouter.ai/api/v1 LLM_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free npm run eval   # modelo gratuito, chave do OpenRouter em OPENAI_API_KEY
 ```

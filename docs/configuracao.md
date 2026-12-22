@@ -19,6 +19,8 @@ Três fontes de configuração, todas na raiz do repositório:
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Usado para embeddings e para geração com `LLM_PROVIDER=ollama`. |
 | `LLM_PROVIDER` | `anthropic` | `anthropic`, `openai` ou `ollama`. |
 | `LLM_MODEL` | `claude-opus-5` / `gpt-5` / `qwen2.5:7b` | Modelo de geração, conforme o provedor. |
+| `LLM_EFFORT` | padrão do modelo | `low`, `medium`, `high`, `xhigh` ou `max` (Anthropic, `output_config.effort`). Ignorado no Haiku 4.5. Veja o estudo de custo em [avaliacao.md](avaliacao.md#estudo-de-custo-dezembro-de-2026). |
+| `LLM_MAX_TOKENS` | `16000` | Teto de saída por resposta; na Anthropic o raciocínio conta dentro dele. Resposta cortada termina com `stop_reason: max_tokens`. |
 | `ANTHROPIC_API_KEY` | — | Necessária com `LLM_PROVIDER=anthropic`. |
 | `OPENAI_API_KEY` | — | Necessária com `EMBED_PROVIDER=openai` ou `LLM_PROVIDER=openai` contra a API da OpenAI. Servidores compatíveis sem chave dispensam. |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Endereço de qualquer API compatível com a da OpenAI: `https://openrouter.ai/api/v1`, `https://api.groq.com/openai/v1`, `http://127.0.0.1:11434/v1` (Ollama). Vale para geração e embeddings. |

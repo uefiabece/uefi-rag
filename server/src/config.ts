@@ -9,6 +9,8 @@ if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 export type Visibility = "publico" | "privado";
 
+export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface RepoConfig {
   name: string;
   visibility: Visibility;
@@ -42,6 +44,9 @@ export const settings = {
   llm: {
     provider: (process.env.LLM_PROVIDER ?? "anthropic") as "anthropic" | "openai" | "ollama",
     model: process.env.LLM_MODEL,
+    // Teto de saída (raciocínio incluso) e esforço; sem valor, 16000 e o padrão do modelo.
+    maxTokens: process.env.LLM_MAX_TOKENS ? Number(process.env.LLM_MAX_TOKENS) : undefined,
+    effort: process.env.LLM_EFFORT as Effort | undefined,
   },
   ollamaUrl: process.env.OLLAMA_URL ?? "http://127.0.0.1:11434",
   // Qualquer servidor compatível com a API da OpenAI (OpenRouter, Groq, o /v1 do Ollama…) serve aqui.

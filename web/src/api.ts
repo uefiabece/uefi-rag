@@ -136,7 +136,8 @@ export interface EvalReport {
     invalidCitations: number;
     abstainedCorrectly: number | null;
     falseAbstentions: number;
-    medianLatencyMs: number;
+    /** null em rodada por lote, que não mede latência. */
+    medianLatencyMs: number | null;
     totalCostUsd?: number | null;
     costPerAnswerUsd?: number | null;
   };

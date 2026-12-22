@@ -1,10 +1,10 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { answer, type Source } from "./answer.js";
-import { ROOT } from "./config.js";
-import { formatUsd, sumCost } from "./cost.js";
+import { answer, parseCitations, prepareAnswer, SYSTEM_PROMPT, type Source } from "./answer.js";
+import { ROOT, settings } from "./config.js";
+import { costUsd, formatUsd, priceFor, sumCost } from "./cost.js";
 import { getDb } from "./db.js";
-import { getGenerator } from "./generate.js";
+import { collectBatch, getGenerator, submitBatch, type ChatTurn, type GenerationOptions, type GenerationResult } from "./generate.js";
 import { DEFAULT_LEXICAL_WEIGHT, search } from "./retrieve.js";
 
 export interface EvalItem {
@@ -67,7 +67,68 @@ export interface EvalOptions {
   answers: boolean;
   label?: string;
   log?: (line: string) => void;
+  /** Trechos entregues ao gerador. A recuperação continua medida até K = 8, para comparar rodadas. */
+  k?: number;
+  generator?: { provider?: string; model?: string } & GenerationOptions;
+  /** Gera pela Message Batches API (metade do preço, sem streaming nem latência). Só Anthropic. */
+  batch?: boolean;
+  /** Retoma um lote já enviado, pelo id salvo em data/eval-lotes/. */
+  resume?: string;
+  /** Teto de gasto da rodada em USD. Em lote, a rodada nem é enviada se a estimativa passar dele. */
+  maxUsd?: number;
 }
+
+/** Saída média presumida para estimar um lote antes de enviá-lo; o pior caso usa max_tokens. */
+const OUTPUT_GUESS = 1500;
+const BATCH_DISCOUNT = 0.5;
+const PENDING_DIR = path.join(ROOT, "data", "eval-lotes");
+
+interface Prepared {
+  sources: Source[];
+  messages: ChatTurn[];
+}
+
+interface Generated {
+  text: string;
+  sources: Source[];
+  citations: { valid: number[]; invalid: number[] };
+  latencyMs: number | null;
+  usage: GenerationResult["usage"];
+  model: string;
+  stopReason: string | null;
+  costUsd: number | null;
+}
+
+function grade(item: EvalItem, r: Generated) {
+  const answerable = item.fontes.length > 0;
+  const found = factsFound(r.text, item.fatos);
+  const cited = r.citations.valid.map((n) => r.sources[n - 1]).filter((s): s is Source => !!s);
+  const didAbstain = abstained(r.text);
+  const factsOk = found.every(Boolean);
+  const citedExpected = cited.some((s) => s.docId && item.fontes.some((e) => s.docId!.startsWith(e)));
+  const pass = answerable
+    ? factsOk && r.citations.valid.length > 0 && r.citations.invalid.length === 0
+    : didAbstain && r.citations.invalid.length === 0;
+  return {
+    text: r.text,
+    pass,
+    factsOk,
+    factsFound: found,
+    citations: r.citations,
+    citedExpected,
+    abstained: didAbstain,
+    sources: r.sources.map((s) => ({ n: s.n, docId: s.docId, title: s.title, subject: s.subject, pages: s.pages, heading: s.heading })),
+    latencyMs: r.latencyMs,
+    usage: r.usage,
+    model: r.model,
+    stopReason: r.stopReason,
+    costUsd: r.costUsd,
+  };
+}
+
+type Graded = ReturnType<typeof grade> | { error: string; pass: false };
+type Retrieval = Record<string, { rank: number | null; docs: string[] }>;
+type Result = EvalItem & { retrieval: Retrieval; answer: Graded | null };
 
 export async function runEval(opts: EvalOptions) {
   const log = opts.log ?? (() => {});
@@ -78,81 +139,137 @@ export async function runEval(opts: EvalOptions) {
     .filter((it) => opts.set === "todos" || it.conjunto === opts.set)
     .slice(0, opts.limit);
   const publicOnly = opts.set === "publico";
+  const k = opts.k ?? K;
   const db = await getDb();
   const embedding = (await db.query<{ value: string }>("SELECT value FROM meta WHERE key = 'embedding'")).rows[0]?.value;
-  const generator = opts.answers ? getGenerator() : null;
+  const generator = opts.answers ? getGenerator(opts.generator) : null;
+  const genOpts: GenerationOptions = {
+    maxTokens: opts.generator?.maxTokens ?? settings.llm.maxTokens,
+    effort: opts.generator?.effort ?? settings.llm.effort,
+  };
+  const batch = !!generator && !!(opts.batch || opts.resume);
+  if (batch && generator!.provider !== "anthropic") throw new Error("--batch só funciona com LLM_PROVIDER=anthropic.");
 
-  const results = [];
-  const ranks: Record<(typeof MODES)[number], (number | null)[]> = { hybrid: [], vector: [], lexical: [] };
+  const results: Result[] = [];
+  const prepared = new Map<string, Prepared>();
+  let spent = 0;
 
-  for (const item of items) {
-    const answerable = item.fontes.length > 0;
-    const retrieval: Record<string, { rank: number | null; docs: string[] }> = {};
-    for (const mode of MODES) {
-      const hits = await search(item.pergunta, { k: K, mode, publicOnly });
-      const docs = hits.map((h) => h.docId);
-      const rank = answerable ? firstRelevantRank(docs, item.fontes) : null;
-      retrieval[mode] = { rank, docs };
-      if (answerable) ranks[mode].push(rank);
-    }
+  const logItem = (r: Result) => {
+    const mark = r.answer ? (r.answer.pass ? "✓" : "✗") : " ";
+    const rank = (m: string) => String(r.retrieval[m]!.rank ?? "–").padStart(2);
+    log(`${mark} ${r.id.padEnd(8)} híbrida ${rank("hybrid")}  vetorial ${rank("vector")}  léxica ${rank("lexical")}  ${r.pergunta}`);
+  };
 
-    let graded: Record<string, unknown> | null = null;
-    if (generator) {
-      try {
-        const r = await answer(item.pergunta, [], { publicOnly }, {}, generator, K);
-        const found = factsFound(r.text, item.fatos);
-        const cited = r.citations.valid.map((n) => r.sources[n - 1]).filter((s): s is Source => !!s);
-        const didAbstain = abstained(r.text);
-        const factsOk = found.every(Boolean);
-        const citedExpected = cited.some((s) => s.docId && item.fontes.some((e) => s.docId!.startsWith(e)));
-        const pass = answerable
-          ? factsOk && r.citations.valid.length > 0 && r.citations.invalid.length === 0
-          : didAbstain && r.citations.invalid.length === 0;
-        graded = {
-          text: r.text,
-          pass,
-          factsOk,
-          factsFound: found,
-          citations: r.citations,
-          citedExpected,
-          abstained: didAbstain,
-          sources: r.sources.map((s) => ({ n: s.n, docId: s.docId, title: s.title, subject: s.subject, pages: s.pages, heading: s.heading })),
-          latencyMs: r.latencyMs,
-          usage: r.usage,
-          model: r.model,
-          costUsd: r.costUsd,
-        };
-      } catch (err) {
-        graded = { error: err instanceof Error ? err.message : String(err), pass: false };
+  if (opts.resume) {
+    const pending = JSON.parse(readFileSync(path.join(PENDING_DIR, `${opts.resume}.json`), "utf8")) as { results: Result[]; prepared: [string, Prepared][] };
+    results.push(...pending.results);
+    for (const [id, p] of pending.prepared) prepared.set(id, p);
+    log(`Retomando o lote ${opts.resume} (${results.length} perguntas)`);
+  } else {
+    for (const item of items) {
+      const answerable = item.fontes.length > 0;
+      const retrieval: Retrieval = {};
+      for (const mode of MODES) {
+        const hits = await search(item.pergunta, { k: K, mode, publicOnly });
+        const docs = hits.map((h) => h.docId);
+        retrieval[mode] = { rank: answerable ? firstRelevantRank(docs, item.fontes) : null, docs };
       }
+
+      let graded: Graded | null = null;
+      if (generator && batch) {
+        prepared.set(item.id, await prepareAnswer(item.pergunta, [], { publicOnly }, k));
+      } else if (generator) {
+        if (opts.maxUsd !== undefined && spent >= opts.maxUsd) {
+          graded = { error: `teto de US$ ${opts.maxUsd} atingido`, pass: false };
+        } else {
+          try {
+            const r = await answer(item.pergunta, [], { publicOnly }, {}, generator, k);
+            spent += r.costUsd ?? 0;
+            graded = grade(item, r);
+          } catch (err) {
+            graded = { error: err instanceof Error ? err.message : String(err), pass: false };
+          }
+        }
+      }
+      const result = { ...item, retrieval, answer: graded };
+      if (!batch) logItem(result);
+      results.push(result);
     }
-    const mark = graded ? (graded.pass ? "✓" : "✗") : " ";
-    log(`${mark} ${item.id.padEnd(8)} híbrida ${String(retrieval.hybrid!.rank ?? "–").padStart(2)}  vetorial ${String(retrieval.vector!.rank ?? "–").padStart(2)}  léxica ${String(retrieval.lexical!.rank ?? "–").padStart(2)}  ${item.pergunta}`);
-    results.push({ ...item, retrieval, answer: graded });
   }
 
-  const retrievalSummary = Object.fromEntries(MODES.map((m) => [m, summarizeRetrieval(ranks[m])]));
-  const answered = results.filter((r) => r.answer && !("error" in r.answer));
+  if (generator && batch) {
+    let batchId = opts.resume;
+    if (!batchId) {
+      const price = priceFor("anthropic", generator.model);
+      if (!price) throw new Error(`Sem preço para anthropic:${generator.model} em precos.config.json; o lote precisa estimar o gasto antes de ser enviado.`);
+      // Português fica perto de 3,5 caracteres por token; dividir por 3,2 erra para cima.
+      const inputTokens = [...prepared.values()].reduce((s, p) => s + (SYSTEM_PROMPT.length + p.messages.at(-1)!.content.length) / 3.2, 0);
+      const maxOut = genOpts.maxTokens ?? 16000;
+      const usd = (out: number) => ((inputTokens * price.entrada + prepared.size * out * price.saida) / 1e6) * BATCH_DISCOUNT;
+      const expected = usd(Math.min(OUTPUT_GUESS, maxOut));
+      log(`\nLote de ${prepared.size} pedidos a ${generator.model}: estimativa ${formatUsd(expected)}, pior caso ${formatUsd(usd(maxOut))} (preço de lote)`);
+      if (opts.maxUsd !== undefined && expected > opts.maxUsd) throw new Error(`Estimativa acima do teto (--max-usd ${opts.maxUsd}). Nada foi enviado.`);
+      batchId = await submitBatch(
+        [...prepared].map(([id, p]) => ({ id, system: SYSTEM_PROMPT, messages: p.messages })),
+        generator.model,
+        genOpts,
+      );
+      // Se o processo cair, `--resume <id>` recupera o resultado sem pagar de novo. data/ fica fora do git: há trechos privados aqui.
+      mkdirSync(PENDING_DIR, { recursive: true });
+      writeFileSync(path.join(PENDING_DIR, `${batchId}.json`), JSON.stringify({ results, prepared: [...prepared] }));
+      log(`Lote ${batchId} enviado`);
+    }
+    const out = await collectBatch(batchId, log);
+    for (const r of results) {
+      const p = prepared.get(r.id);
+      const g = out.get(r.id);
+      if (!p || !g) continue;
+      if ("error" in g) {
+        r.answer = { error: g.error, pass: false };
+      } else {
+        // Mesmo tratamento de answer(): recusa sem texto vira aviso, não resposta vazia.
+        const text = g.stopReason === "refusal" && !g.text.trim() ? "O modelo recusou esta pergunta. Tente reformulá-la." : g.text;
+        r.answer = grade(r, {
+          ...g,
+          text,
+          sources: p.sources,
+          citations: parseCitations(text, p.sources.length),
+          latencyMs: null,
+          costUsd: costUsd("anthropic", g.model, g.usage),
+        });
+      }
+      logItem(r);
+    }
+  }
+
+  const ranks = Object.fromEntries(MODES.map((m) => [m, results.filter((r) => r.fontes.length).map((r) => r.retrieval[m]!.rank)]));
+  const retrievalSummary = Object.fromEntries(MODES.map((m) => [m, summarizeRetrieval(ranks[m]!)]));
+  const answered = results.filter((r): r is Result & { answer: ReturnType<typeof grade> } => !!r.answer && !("error" in r.answer));
   const answerable = answered.filter((r) => r.fontes.length > 0);
   const outOfScope = answered.filter((r) => r.fontes.length === 0);
-  const rate = (xs: unknown[], pred: (x: (typeof answered)[number]) => boolean) =>
-    xs.length ? (xs as typeof answered).filter(pred).length / xs.length : null;
+  const rate = (xs: typeof answered, pred: (x: (typeof answered)[number]) => boolean) => (xs.length ? xs.filter(pred).length / xs.length : null);
+  const mean = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : null);
   // null se alguma resposta não tem preço conhecido.
-  const totalCostUsd = sumCost(answered.map((r) => (r.answer?.costUsd ?? null) as number | null));
+  const totalCostUsd = sumCost(answered.map((r) => r.answer.costUsd));
   const answersSummary = generator
     ? {
         n: answered.length,
         errors: results.length - answered.length,
-        pass: rate(answered, (r) => !!r.answer?.pass),
-        factsOk: rate(answerable, (r) => !!r.answer?.factsOk),
-        citedExpected: rate(answerable, (r) => !!r.answer?.citedExpected),
-        invalidCitations: answered.reduce((s, r) => s + ((r.answer?.citations as { invalid: number[] }).invalid.length ?? 0), 0),
-        abstainedCorrectly: rate(outOfScope, (r) => !!r.answer?.abstained),
-        falseAbstentions: answerable.filter((r) => r.answer?.abstained && !r.answer?.factsOk).length,
-        medianLatencyMs: median(answered.map((r) => Number(r.answer?.latencyMs ?? 0))),
+        pass: rate(answered, (r) => r.answer.pass),
+        factsOk: rate(answerable, (r) => r.answer.factsOk),
+        citedExpected: rate(answerable, (r) => r.answer.citedExpected),
+        invalidCitations: answered.reduce((s, r) => s + r.answer.citations.invalid.length, 0),
+        abstainedCorrectly: rate(outOfScope, (r) => r.answer.abstained),
+        falseAbstentions: answerable.filter((r) => r.answer.abstained && !r.answer.factsOk).length,
+        // Respostas cortadas pelo teto de saída: o efeito colateral a vigiar quando se baixa max_tokens.
+        truncated: answered.filter((r) => r.answer.stopReason === "max_tokens").length,
+        medianLatencyMs: batch ? null : median(answered.map((r) => Number(r.answer.latencyMs ?? 0))),
+        meanInputTokens: mean(answered.flatMap((r) => (r.answer.usage ? [r.answer.usage.inputTokens] : []))),
+        meanOutputTokens: mean(answered.flatMap((r) => (r.answer.usage ? [r.answer.usage.outputTokens] : []))),
+        // Custo a preço normal, o que uma consulta de verdade pagaria; o lote só barateia a medição.
         totalCostUsd,
-        // Média por resposta, para comparar rodadas de tamanhos diferentes.
         costPerAnswerUsd: totalCostUsd === null || !answered.length ? null : totalCostUsd / answered.length,
+        spentUsd: totalCostUsd === null ? null : totalCostUsd * (batch ? BATCH_DISCOUNT : 1),
       }
     : null;
 
@@ -160,10 +277,11 @@ export async function runEval(opts: EvalOptions) {
     date: new Date().toISOString(),
     label: opts.label ?? null,
     set: opts.set,
-    k: K,
+    k,
     lexicalWeight: DEFAULT_LEXICAL_WEIGHT,
     embedding,
     generator: generator ? `${generator.provider}:${generator.model}` : null,
+    generation: generator ? { maxTokens: genOpts.maxTokens ?? null, effort: genOpts.effort ?? null, batch } : null,
     retrieval: retrievalSummary,
     answers: answersSummary,
     items: results,
@@ -185,10 +303,13 @@ export async function runEval(opts: EvalOptions) {
     log(`  ${m.padEnd(9)} ${pct(s.hit1)}  ${pct(s.hit3)}  ${pct(s.hit8)}  ${s.mrr.toFixed(2)}`);
   }
   if (answersSummary) {
-    log(`\nRespostas (${report.generator})`);
+    const g = report.generation!;
+    log(`\nRespostas (${report.generator}, k=${k}, max_tokens ${g.maxTokens ?? 16000}, esforço ${g.effort ?? "padrão"}${batch ? ", lote" : ""})`);
     log(`  aprovadas ${pct(answersSummary.pass)} · fatos ${pct(answersSummary.factsOk)} · cita a fonte esperada ${pct(answersSummary.citedExpected)}`);
-    log(`  abstenção correta fora do acervo ${pct(answersSummary.abstainedCorrectly)} · abstenções indevidas ${answersSummary.falseAbstentions} · citações inválidas ${answersSummary.invalidCitations}`);
-    log(`  latência mediana ${answersSummary.medianLatencyMs} ms · custo ${formatUsd(answersSummary.totalCostUsd)} (${formatUsd(answersSummary.costPerAnswerUsd)} por resposta)`);
+    log(`  abstenção correta fora do acervo ${pct(answersSummary.abstainedCorrectly)} · abstenções indevidas ${answersSummary.falseAbstentions} · citações inválidas ${answersSummary.invalidCitations} · cortadas ${answersSummary.truncated}`);
+    log(`  tokens médios: entrada ${answersSummary.meanInputTokens?.toFixed(0) ?? "–"}, saída ${answersSummary.meanOutputTokens?.toFixed(0) ?? "–"}`);
+    if (answersSummary.medianLatencyMs !== null) log(`  latência mediana ${answersSummary.medianLatencyMs} ms`);
+    log(`  custo ${formatUsd(answersSummary.totalCostUsd)} (${formatUsd(answersSummary.costPerAnswerUsd)} por resposta) · gasto real ${formatUsd(answersSummary.spentUsd)}`);
   }
   log(`\nSalvo em ${path.relative(ROOT, path.join(dir, name))}`);
   return report;

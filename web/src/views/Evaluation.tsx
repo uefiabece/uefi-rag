@@ -45,7 +45,7 @@ export function Evaluation() {
             <div className="stat"><div className="v">{pct(a.abstainedCorrectly)}</div><div className="l">abstenções corretas fora do acervo ({outOfScope})</div></div>
             <div className="stat"><div className="v">{pct(a.factsOk)}</div><div className="l">com todos os fatos do gabarito</div></div>
             <div className="stat"><div className="v">{pct(a.citedExpected)}</div><div className="l">citam o documento esperado</div></div>
-            <div className="stat"><div className="v">{(a.medianLatencyMs / 1000).toFixed(1).replace(".", ",")} s</div><div className="l">latência mediana</div></div>
+            <div className="stat"><div className="v">{a.medianLatencyMs === null ? "–" : `${(a.medianLatencyMs / 1000).toFixed(1).replace(".", ",")} s`}</div><div className="l">latência mediana</div></div>
             {a.costPerAnswerUsd !== undefined && (
               <div className="stat"><div className="v">{formatUsd(a.costPerAnswerUsd)}</div><div className="l">custo por resposta</div></div>
             )}

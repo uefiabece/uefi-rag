@@ -1,5 +1,5 @@
 import Anthropic from "@anthropic-ai/sdk";
-import { settings } from "./config.js";
+import { settings, type Effort } from "./config.js";
 
 export interface ChatTurn {
   role: "user" | "assistant";
@@ -19,22 +19,40 @@ export interface Generator {
   stream(system: string, messages: ChatTurn[], onText: (delta: string) => void, signal?: AbortSignal): Promise<GenerationResult>;
 }
 
+export interface GenerationOptions {
+  /** Teto de tokens de saída. Na Anthropic o raciocínio conta dentro dele. */
+  maxTokens?: number;
+  effort?: Effort;
+}
+
+/**
+ * Parâmetros comuns à chamada em streaming e ao lote. Haiku 4.5 não aceita thinking adaptativo
+ * nem `effort` (400): roda sem raciocínio estendido.
+ */
+export function anthropicParams(model: string, system: string, messages: ChatTurn[], opts: GenerationOptions) {
+  const legacy = model.startsWith("claude-haiku-4");
+  return {
+    model,
+    max_tokens: opts.maxTokens ?? 16000,
+    ...(!legacy && { thinking: { type: "adaptive" as const } }),
+    ...(!legacy && opts.effort && { output_config: { effort: opts.effort } }),
+    system,
+    messages,
+  };
+}
+
 class AnthropicGenerator implements Generator {
   readonly provider = "anthropic";
   private client = new Anthropic();
-  constructor(readonly model: string) {}
+  constructor(readonly model: string, private opts: GenerationOptions = {}) {}
 
   async stream(system: string, messages: ChatTurn[], onText: (delta: string) => void, signal?: AbortSignal) {
     // Fallback no servidor: se o modelo recusar por política, a mesma requisição continua noutro modelo.
     const stream = this.client.beta.messages.stream(
       {
-        model: this.model,
-        max_tokens: 16000,
-        thinking: { type: "adaptive" },
+        ...anthropicParams(this.model, system, messages, this.opts),
         betas: ["server-side-fallback-2026-07-01"],
         fallbacks: "default",
-        system,
-        messages,
       },
       { signal },
     );
@@ -61,7 +79,7 @@ class AnthropicGenerator implements Generator {
 
 class OpenAIGenerator implements Generator {
   readonly provider = "openai";
-  constructor(readonly model: string, private apiKey: string | undefined, private url: string) {}
+  constructor(readonly model: string, private apiKey: string | undefined, private url: string, private opts: GenerationOptions = {}) {}
 
   async stream(system: string, messages: ChatTurn[], onText: (delta: string) => void, signal?: AbortSignal) {
     const request = () =>
@@ -73,6 +91,7 @@ class OpenAIGenerator implements Generator {
           model: this.model,
           stream: true,
           stream_options: { include_usage: true },
+          ...(this.opts.maxTokens && { max_tokens: this.opts.maxTokens }),
           messages: [{ role: "system", content: system }, ...messages],
         }),
       });
@@ -108,7 +127,7 @@ class OpenAIGenerator implements Generator {
 
 class OllamaGenerator implements Generator {
   readonly provider = "ollama";
-  constructor(readonly model: string, private url: string) {}
+  constructor(readonly model: string, private url: string, private opts: GenerationOptions = {}) {}
 
   async stream(system: string, messages: ChatTurn[], onText: (delta: string) => void, signal?: AbortSignal) {
     const res = await fetch(`${this.url}/api/chat`, {
@@ -118,7 +137,7 @@ class OllamaGenerator implements Generator {
       body: JSON.stringify({
         model: this.model,
         stream: true,
-        options: { num_ctx: 16384, temperature: 0.2 },
+        options: { num_ctx: 16384, temperature: 0.2, ...(this.opts.maxTokens && { num_predict: this.opts.maxTokens }) },
         messages: [{ role: "system", content: system }, ...messages],
       }),
     });
@@ -174,19 +193,69 @@ async function* sseData(body: ReadableStream<Uint8Array>): AsyncGenerator<string
   for await (const line of lines(body)) if (line.startsWith("data:")) yield line.slice(5).trim();
 }
 
-export function getGenerator(override?: { provider?: string; model?: string }): Generator {
+export function getGenerator(override?: { provider?: string; model?: string } & GenerationOptions): Generator {
   const provider = override?.provider ?? settings.llm.provider;
   const model = override?.model ?? settings.llm.model;
+  const opts: GenerationOptions = { maxTokens: override?.maxTokens ?? settings.llm.maxTokens, effort: override?.effort ?? settings.llm.effort };
   switch (provider) {
     case "openai": {
       const key = process.env.OPENAI_API_KEY;
       // Servidores locais compatíveis (Ollama, LM Studio) não pedem chave; a API da OpenAI sim.
       if (!key && !process.env.OPENAI_BASE_URL) throw new Error("LLM_PROVIDER=openai exige OPENAI_API_KEY (ou OPENAI_BASE_URL para um servidor compatível sem chave).");
-      return new OpenAIGenerator(model ?? "gpt-5", key, settings.openaiUrl);
+      return new OpenAIGenerator(model ?? "gpt-5", key, settings.openaiUrl, opts);
     }
     case "ollama":
-      return new OllamaGenerator(model ?? "qwen2.5:7b", settings.ollamaUrl);
+      return new OllamaGenerator(model ?? "qwen2.5:7b", settings.ollamaUrl, opts);
     default:
-      return new AnthropicGenerator(model ?? "claude-opus-5");
+      return new AnthropicGenerator(model ?? "claude-opus-5", opts);
   }
+}
+
+// ---------------------------------------------------------------- lote (Message Batches)
+
+/**
+ * Lotes da Anthropic custam metade e não têm streaming: servem para medição (eval), não para quem espera a resposta.
+ * O fallback por recusa não é aceito em lote; uma recusa volta como `stopReason: "refusal"`.
+ */
+export interface BatchRequest {
+  id: string;
+  system: string;
+  messages: ChatTurn[];
+}
+
+export async function submitBatch(requests: BatchRequest[], model: string, opts: GenerationOptions): Promise<string> {
+  const batch = await new Anthropic().messages.batches.create({
+    requests: requests.map((r) => ({ custom_id: r.id, params: anthropicParams(model, r.system, r.messages, opts) })),
+  });
+  return batch.id;
+}
+
+export async function collectBatch(
+  id: string,
+  log: (line: string) => void = () => {},
+  pollMs = 30_000,
+): Promise<Map<string, GenerationResult | { error: string }>> {
+  const client = new Anthropic();
+  for (;;) {
+    const b = await client.messages.batches.retrieve(id);
+    if (b.processing_status === "ended") break;
+    const c = b.request_counts;
+    log(`  lote ${id}: ${c.succeeded + c.errored + c.canceled + c.expired} de ${c.processing + c.succeeded + c.errored + c.canceled + c.expired} prontos`);
+    await sleep(pollMs);
+  }
+  const out = new Map<string, GenerationResult | { error: string }>();
+  for await (const r of await client.messages.batches.results(id)) {
+    if (r.result.type === "succeeded") {
+      const m = r.result.message;
+      out.set(r.custom_id, {
+        text: m.content.map((b) => (b.type === "text" ? b.text : "")).join(""),
+        model: m.model,
+        stopReason: m.stop_reason,
+        usage: { inputTokens: m.usage.input_tokens, outputTokens: m.usage.output_tokens },
+      });
+    } else {
+      out.set(r.custom_id, { error: r.result.type === "errored" ? `${r.result.error.error.type}: ${r.result.error.error.message}` : r.result.type });
+    }
+  }
+  return out;
 }
