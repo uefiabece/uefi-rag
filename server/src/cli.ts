@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import type { Effort } from "./config.js";
 import { getDb } from "./db.js";
 import { flushTracing, initTracing } from "./trace.js";
 
@@ -20,6 +21,12 @@ const { values, positionals } = parseArgs({
     "no-answers": { type: "boolean" },
     label: { type: "string" },
     prof: { type: "string" },
+    model: { type: "string" },
+    "max-tokens": { type: "string" },
+    effort: { type: "string" },
+    batch: { type: "boolean" },
+    resume: { type: "string" },
+    "max-usd": { type: "string" },
   },
 });
 
@@ -153,6 +160,15 @@ async function main() {
         answers: !values["no-answers"],
         label: values.label,
         log: console.log,
+        k: values.k ? Number(values.k) : undefined,
+        generator: {
+          model: values.model,
+          maxTokens: values["max-tokens"] ? Number(values["max-tokens"]) : undefined,
+          effort: values.effort as Effort | undefined,
+        },
+        batch: values.batch,
+        resume: values.resume,
+        maxUsd: values["max-usd"] ? Number(values["max-usd"]) : undefined,
       });
       break;
     }

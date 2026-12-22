@@ -140,6 +140,27 @@ export function retrievalQuery(question: string, history: ChatTurn[]): string {
   return lastUser && question.length < 80 ? `${lastUser.content}\n${question}` : question;
 }
 
+/** Busca, grafo e a mensagem com as fontes: tudo antes do gerador. O eval em lote monta o prompt por aqui. */
+export async function prepareAnswer(
+  question: string,
+  history: ChatTurn[],
+  filters: SearchFilters,
+  k: number,
+): Promise<{ sources: Source[]; messages: ChatTurn[] }> {
+  const query = retrievalQuery(question, history);
+  const [hits, graph] = await Promise.all([
+    search(query, { ...filters, k }),
+    withSpan("rag.grafo", {}, async (span) => {
+      const g = await graphContext(query, filters);
+      span.setAttributes({ "rag.graph.found": !!g, "rag.graph.chars": g?.length ?? 0 });
+      return g;
+    }),
+  ]);
+  const sources = toSources(hits, graph);
+  const user = `<fontes>\n${renderSources(sources)}\n</fontes>\n\n<pergunta>\n${question}\n</pergunta>`;
+  return { sources, messages: [...history.slice(-6), { role: "user", content: user }] };
+}
+
 export async function answer(
   question: string,
   history: ChatTurn[] = [],
@@ -151,21 +172,10 @@ export async function answer(
   const rootAttrs = { "rag.k": k, "rag.history_turns": history.length, ...contentAttributes({ "rag.question": question }) };
   return withSpan("rag.resposta", rootAttrs, async (root) => {
     const started = Date.now();
-    const query = retrievalQuery(question, history);
-    const [hits, graph] = await Promise.all([
-      search(query, { ...filters, k }),
-      withSpan("rag.grafo", {}, async (span) => {
-        const g = await graphContext(query, filters);
-        span.setAttributes({ "rag.graph.found": !!g, "rag.graph.chars": g?.length ?? 0 });
-        return g;
-      }),
-    ]);
-    const sources = toSources(hits, graph);
+    const { sources, messages } = await prepareAnswer(question, history, filters, k);
     const retrievalMs = Date.now() - started;
     cb.onSources?.(sources);
 
-    const user = `<fontes>\n${renderSources(sources)}\n</fontes>\n\n<pergunta>\n${question}\n</pergunta>`;
-    const messages: ChatTurn[] = [...history.slice(-6), { role: "user", content: user }];
     const result = await traceGeneration(
       generator,
       "rag.geracao",
